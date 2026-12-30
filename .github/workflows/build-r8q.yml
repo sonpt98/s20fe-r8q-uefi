@@ -1,0 +1,189 @@
+name: Build S20 FE (r8q) UEFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      acpi_profile:
+        description: "Cấu hình ACPI (chọn sm8250-bringup để thử boot WinPE/Windows)"
+        required: true
+        type: choice
+        default: sm8250-bringup
+        options:
+          - sm8250-bringup
+          - kona-minimal
+          - none
+      build_mode:
+        description: "Chế độ biên dịch"
+        required: true
+        type: choice
+        default: RELEASE
+        options:
+          - RELEASE
+          - DEBUG
+      enable_secureboot:
+        description: "Bật UEFI Secure Boot"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  CI_BUILD: "true"
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  build-r8q:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Clone Project-Silicium/Mu-Silicium
+        run: |
+          git clone https://github.com/Project-Silicium/Mu-Silicium.git Mu-Silicium
+
+      - name: Install build dependencies
+        working-directory: Mu-Silicium
+        run: |
+          bash ./setup_env.sh -p apt
+
+      - name: Configure experimental SM8250 ACPI for r8q
+        if: ${{ inputs.acpi_profile != 'none' }}
+        working-directory: Mu-Silicium
+        env:
+          ACPI_PROFILE: ${{ inputs.acpi_profile }}
+        run: |
+          set -euo pipefail
+          git submodule update --init Silicium-ACPI
+
+          ACPI_DIR="Platforms/Samsung/r8qPkg/AcpiTables"
+          mkdir -p "$ACPI_DIR"
+
+          if [ "$ACPI_PROFILE" = "sm8250-bringup" ]; then
+            DSDT_SRC="Silicium-ACPI/Platforms/OnePlus/kebab/DSDT.aml"
+          elif [ "$ACPI_PROFILE" = "kona-minimal" ]; then
+            DSDT_SRC="Silicium-ACPI/Silicon/Qualcomm/Kona/DSDT_Minimal.aml"
+          else
+            echo "Unknown ACPI profile: $ACPI_PROFILE" >&2
+            exit 1
+          fi
+
+          cp "$DSDT_SRC" "$ACPI_DIR/DSDT.aml"
+          cp "Silicium-ACPI/Common/SSDT.aml" "$ACPI_DIR/SSDT.aml"
+          for tbl in APIC DBG2 FACP GTDT PPTT; do
+            cp "Silicium-ACPI/Silicon/Qualcomm/Kona/${tbl}.aml" "$ACPI_DIR/${tbl}.aml"
+          done
+
+          cat > "$ACPI_DIR/AcpiTables.inf" <<'EOF'
+          [Defines]
+            INF_VERSION                    = 0x00010005
+            BASE_NAME                      = AcpiTables
+            FILE_GUID                      = 7E374E25-8E01-4FEE-87F2-390C23C606CD
+            MODULE_TYPE                    = USER_DEFINED
+            VERSION_STRING                 = 1.0
+
+          [Binaries]
+            ASL|DSDT.aml
+            ASL|SSDT.aml
+            ASL|APIC.aml
+            ASL|DBG2.aml
+            ASL|FACP.aml
+            ASL|GTDT.aml
+            ASL|PPTT.aml
+          EOF
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          dsc_path = Path("Platforms/Samsung/r8qPkg/r8q.dsc")
+          dsc = dsc_path.read_text()
+          old_dsc = "#r8q/AcpiTables.inf"
+          new_dsc = "r8qPkg/AcpiTables/AcpiTables.inf"
+          assert old_dsc in dsc, f"Expected {old_dsc!r} in {dsc_path}"
+          dsc_path.write_text(dsc.replace(old_dsc, new_dsc, 1))
+
+          fdf_path = Path("Platforms/Samsung/r8qPkg/r8q.fdf")
+          fdf = fdf_path.read_text()
+          replacements = [
+              (
+                  "#INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf",
+                  "INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf",
+              ),
+              (
+                  "#INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf",
+                  "INF MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf",
+              ),
+              (
+                  "#INF RuleOverride = ACPITABLE r8q/AcpiTables.inf",
+                  "INF RuleOverride = ACPITABLE r8qPkg/AcpiTables/AcpiTables.inf",
+              ),
+          ]
+          for old, new in replacements:
+              assert old in fdf, f"Expected {old!r} in {fdf_path}"
+              fdf = fdf.replace(old, new, 1)
+          fdf_path.write_text(fdf)
+          PY
+
+          echo "=== Patched r8q.dsc / r8q.fdf ==="
+          git diff Platforms/Samsung/r8qPkg/
+
+      - name: Build UEFI image for r8q
+        working-directory: Mu-Silicium
+        env:
+          BUILD_MODE: ${{ inputs.build_mode }}
+          ENABLE_SECUREBOOT: ${{ inputs.enable_secureboot }}
+        run: |
+          set -euo pipefail
+          ARGS=(-d r8q -r "$BUILD_MODE" -c)
+          if [ "$ENABLE_SECUREBOOT" = "true" ]; then
+            ARGS+=(-s)
+          fi
+          python3 ./build_uefi.py "${ARGS[@]}"
+
+      - name: Package downloadable artifacts
+        env:
+          ACPI_PROFILE: ${{ inputs.acpi_profile }}
+          BUILD_MODE: ${{ inputs.build_mode }}
+          ENABLE_SECUREBOOT: ${{ inputs.enable_secureboot }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-output
+
+          IMG_FILE="$(ls Mu-Silicium/Mu-r8q*.img | head -n 1)"
+          if [ -z "$IMG_FILE" ] || [ ! -f "$IMG_FILE" ]; then
+            echo "Build did not produce Mu-r8q*.img" >&2
+            ls -la Mu-Silicium/
+            exit 1
+          fi
+
+          cp "$IMG_FILE" release-output/Mu-r8q.img
+
+          # Tạo thêm gói .tar chuẩn ustar để flash bằng Odin (ô AP) nếu không dùng TWRP
+          cp "$IMG_FILE" boot.img
+          tar -H ustar -cf release-output/Mu-r8q-odin.tar boot.img
+          rm -f boot.img
+
+          MU_SHA="$(git -C Mu-Silicium rev-parse HEAD)"
+          ACPI_SHA="$(git -C Mu-Silicium/Silicium-ACPI rev-parse HEAD 2>/dev/null || echo 'not-initialized')"
+
+          {
+            echo "Device: Samsung Galaxy S20 FE Snapdragon (SM-G780G / r8q)"
+            echo "ACPI Profile: $ACPI_PROFILE"
+            echo "Build Mode: $BUILD_MODE"
+            echo "Secure Boot: $ENABLE_SECUREBOOT"
+            echo "Mu-Silicium Commit: $MU_SHA"
+            echo "Silicium-ACPI Commit: $ACPI_SHA"
+            echo "Built At (UTC): $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo ""
+            echo "SHA256:"
+            (cd release-output && sha256sum Mu-r8q.img Mu-r8q-odin.tar)
+          } > release-output/BUILD_INFO.txt
+
+          cat release-output/BUILD_INFO.txt
+          ls -lh release-output/
+
+      - name: Upload UEFI Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: s20fe-r8q-uefi-${{ inputs.acpi_profile }}-${{ inputs.build_mode }}
+          path: release-output/
+          compression-level: 9
+          if-no-files-found: error
