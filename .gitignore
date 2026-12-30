@@ -1,3 +1,8 @@
 .bin/
 output/
+backups/
+dualboot-zips/
+drivers-kona/
+winpe-auto/
+tmp_ref/
 .DS_Store

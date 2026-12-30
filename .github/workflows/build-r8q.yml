@@ -10,6 +10,7 @@ on:
         default: sm8250-bringup
         options:
           - sm8250-bringup
+          - alioth-full-acpi
           - kona-minimal
           - none
       build_mode:
@@ -135,6 +136,8 @@ jobs:
 
           if [ "$ACPI_PROFILE" = "sm8250-bringup" ]; then
             DSDT_SRC="Silicium-ACPI/Platforms/OnePlus/kebab/DSDT.aml"
+          elif [ "$ACPI_PROFILE" = "alioth-full-acpi" ]; then
+            DSDT_SRC="Silicium-ACPI/Platforms/Xiaomi/alioth/DSDT.aml"
           elif [ "$ACPI_PROFILE" = "kona-minimal" ]; then
             DSDT_SRC="Silicium-ACPI/Silicon/Qualcomm/Kona/DSDT_Minimal.aml"
           else
@@ -144,27 +147,30 @@ jobs:
 
           cp "$DSDT_SRC" "$ACPI_DIR/DSDT.aml"
           cp "Silicium-ACPI/Common/SSDT.aml" "$ACPI_DIR/SSDT.aml"
-          for tbl in APIC DBG2 FACP GTDT PPTT; do
+          if [ "$ACPI_PROFILE" = "alioth-full-acpi" ]; then
+            ACPI_TABLES="APIC CSRT DBG2 FACP GTDT IORT MCFG PPTT"
+          else
+            ACPI_TABLES="APIC DBG2 FACP GTDT PPTT"
+          fi
+          for tbl in $ACPI_TABLES; do
             cp "Silicium-ACPI/Silicon/Qualcomm/Kona/${tbl}.aml" "$ACPI_DIR/${tbl}.aml"
           done
 
-          cat > "$ACPI_DIR/AcpiTables.inf" <<'EOF'
-          [Defines]
-            INF_VERSION                    = 0x00010005
-            BASE_NAME                      = AcpiTables
-            FILE_GUID                      = 7E374E25-8E01-4FEE-87F2-390C23C606CD
-            MODULE_TYPE                    = USER_DEFINED
-            VERSION_STRING                 = 1.0
-
-          [Binaries]
-            ASL|DSDT.aml
-            ASL|SSDT.aml
-            ASL|APIC.aml
-            ASL|DBG2.aml
-            ASL|FACP.aml
-            ASL|GTDT.aml
-            ASL|PPTT.aml
-          EOF
+          {
+            echo "[Defines]"
+            echo "  INF_VERSION                    = 0x00010005"
+            echo "  BASE_NAME                      = AcpiTables"
+            echo "  FILE_GUID                      = 7E374E25-8E01-4FEE-87F2-390C23C606CD"
+            echo "  MODULE_TYPE                    = USER_DEFINED"
+            echo "  VERSION_STRING                 = 1.0"
+            echo ""
+            echo "[Binaries]"
+            echo "  ASL|DSDT.aml"
+            echo "  ASL|SSDT.aml"
+            for tbl in $ACPI_TABLES; do
+              echo "  ASL|${tbl}.aml"
+            done
+          } > "$ACPI_DIR/AcpiTables.inf"
 
           python3 - <<'PY'
           from pathlib import Path
